@@ -1,0 +1,26 @@
+[package]
+name = "nestrs-cache-manager"
+version = "0.1.2"
+edition = "2024"
+description = "Rust port of @nestjs/cache-manager backed by moka."
+license = "MIT"
+exclude = ["target/", "target-*/", "*-upstream/", "**/target/", "**/target-*/"]
+readme = "README.md"
+repository = "https://github.com/nestrust/nestrs-cache-manager"
+homepage = "https://github.com/nestrust/nestrs-cache-manager"
+documentation = "https://docs.rs/nestrs-cache-manager"
+
+[lib]
+name = "cache_manager"
+
+[dependencies]
+async-trait = "0.1"
+moka = { version = "0.12", features = ["future"] }
+cache-manager-macros = { path = "../nestrs-cache-manager-macros", package = "nestrs-cache-manager-macros", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
