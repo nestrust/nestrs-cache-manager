@@ -21,7 +21,7 @@ pub use cache_constants::{
     CACHE_KEY_METADATA, CACHE_MANAGER, CACHE_MODULE_OPTIONS, CACHE_TTL_METADATA,
 };
 pub use cache_manager_macros::Cached;
-pub use cache_module::{Cache, CacheModule, DynamicModule, Provider, ProviderKind};
+pub use cache_module::{Cache, CacheModule, CacheRuntimeOptions, DynamicModule, Provider, ProviderKind};
 pub use cache_module_definition::{ConfigurableModuleClass, MODULE_OPTIONS_TOKEN};
 pub use cache_providers::{
     CacheManager, CacheManagerError, CacheValue, Keyv, KeyvStoreAdapter, createCacheManager,

@@ -108,7 +108,7 @@ impl CacheEntry {
     fn new(value: CacheValue, ttl: Option<Duration>) -> Self {
         Self {
             value,
-            expires_at: ttl.map(|ttl| Instant::now() + ttl),
+            expires_at: ttl.and_then(|ttl| Instant::now().checked_add(ttl)),
         }
     }
 
@@ -116,6 +116,46 @@ impl CacheEntry {
         self.expires_at
             .map(|expires_at| Instant::now() >= expires_at)
             .unwrap_or(false)
+    }
+}
+
+pub(crate) struct MemoryStore(MokaCache<String, CacheEntry>);
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self(MokaCache::builder().build())
+    }
+}
+
+#[async_trait]
+impl KeyvStoreAdapter for MemoryStore {
+    async fn get(&self, key: &str) -> Result<Option<CacheValue>, CacheManagerError> {
+        match self.0.get(key).await {
+            Some(entry) if entry.is_expired() => {
+                self.0.invalidate(key).await;
+                Ok(None)
+            }
+            entry => Ok(entry.map(|entry| entry.value)),
+        }
+    }
+
+    async fn set(
+        &self,
+        key: &str,
+        value: CacheValue,
+        ttl: Option<Duration>,
+    ) -> Result<(), CacheManagerError> {
+        self.0.insert(key.into(), CacheEntry::new(value, ttl)).await;
+        Ok(())
+    }
+
+    async fn del(&self, key: &str) -> Result<bool, CacheManagerError> {
+        Ok(self.0.remove(key).await.is_some())
+    }
+
+    async fn reset(&self) -> Result<(), CacheManagerError> {
+        self.0.invalidate_all();
+        Ok(())
     }
 }
 
@@ -155,12 +195,6 @@ impl CacheManager {
 
         for store in &self.stores {
             if let Some(value) = store.get(key).await? {
-                self.cache
-                    .insert(
-                        key.to_string(),
-                        CacheEntry::new(value.clone(), self.options.ttl_duration()),
-                    )
-                    .await;
                 return Ok(Some(value));
             }
         }
@@ -184,17 +218,12 @@ impl CacheManager {
         value: CacheValue,
         ttl: Option<Duration>,
     ) -> Result<(), CacheManagerError> {
-        match ttl.or_else(|| self.options.ttl_duration()) {
-            Some(ttl) => {
-                self.cache
-                    .insert(key.to_string(), CacheEntry::new(value.clone(), Some(ttl)))
-                    .await
-            }
-            None => {
-                self.cache
-                    .insert(key.to_string(), CacheEntry::new(value.clone(), None))
-                    .await
-            }
+        let ttl = ttl.or_else(|| self.options.ttl_duration());
+        if self.stores.is_empty() {
+            self.cache
+                .insert(key.to_string(), CacheEntry::new(value, ttl))
+                .await;
+            return Ok(());
         }
 
         for store in &self.stores {
@@ -221,10 +250,13 @@ impl CacheManager {
     }
 
     pub async fn onModuleDestroy(&self) -> Result<(), CacheManagerError> {
+        let mut failure = None;
         for store in &self.stores {
-            store.disconnect().await?;
+            if let Err(error) = store.disconnect().await {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn options(&self) -> &CacheManagerOptions {

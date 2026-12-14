@@ -89,6 +89,10 @@ pub struct Cache;
 #[derive(Default)]
 pub struct CacheModule;
 
+use crate::{
+    Keyv, KeyvStoreAdapter, cache_providers::MemoryStore,
+    interfaces::cache_manager_interface::StoreConfig,
+};
 use nest_core::{
     hooks::NativeLifecycle,
     injector::{
@@ -101,7 +105,50 @@ use nest_core::{
         AsyncModuleOptions, IntoModuleDefinition, ModuleDefinition, ModuleMetadata, NativeProvider,
     },
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+#[derive(Clone, Default)]
+pub struct CacheRuntimeOptions {
+    pub options: CacheOptions,
+    pub adapters: BTreeMap<String, Arc<dyn KeyvStoreAdapter>>,
+    pub is_global: bool,
+}
+
+impl From<CacheOptions> for CacheRuntimeOptions {
+    fn from(options: CacheOptions) -> Self {
+        Self {
+            options,
+            ..Default::default()
+        }
+    }
+}
+
+impl CacheRuntimeOptions {
+    fn build(&self) -> Result<crate::CacheManager, String> {
+        let stores = self.options.stores.as_deref().unwrap_or_default();
+        let mut backends: Vec<Arc<dyn KeyvStoreAdapter>> = Vec::with_capacity(stores.len());
+        for store in stores {
+            let backend: Arc<dyn KeyvStoreAdapter> = match store {
+                StoreConfig::Moka | StoreConfig::Cacheable => Arc::new(MemoryStore::default()),
+                StoreConfig::KeyvStoreAdapter(name) => self
+                    .adapters
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("Cache store adapter '{name}' is not registered"))?,
+            };
+            backends.push(Arc::new(Keyv::new(
+                backend,
+                self.options.ttl_duration(),
+                self.options.namespace.clone(),
+            )));
+        }
+        Ok(crate::CacheManager::with_stores(
+            self.options.clone(),
+            backends,
+        ))
+    }
+}
 
 impl IntoModuleDefinition for DynamicModule {
     fn into_module_definition(self) -> Result<ModuleDefinition, String> {
@@ -110,9 +157,9 @@ impl IntoModuleDefinition for DynamicModule {
         )?;
         let mut module = CacheModule::native_metadata(self.global);
         module.providers.push(NativeProvider::value(
-            InjectionToken::named(crate::CACHE_MODULE_OPTIONS),
-            "CacheOptions",
-            Arc::new(options),
+            InjectionToken::of::<CacheRuntimeOptions>(),
+            "CacheRuntimeOptions",
+            Arc::new(CacheRuntimeOptions::from(options)),
         ));
         Ok(ModuleDefinition::dynamic_module(module))
     }
@@ -133,8 +180,43 @@ impl CacheRegistrationOptions for CacheModuleAsyncOptions {
 impl CacheRegistrationOptions for AsyncModuleOptions<CacheOptions> {
     type Output = ModuleDefinition;
     fn register(self) -> Self::Output {
+        CacheModule::native_metadata(false).registerAsync(
+            InjectionToken::of::<CacheRuntimeOptions>(),
+            self.map(CacheRuntimeOptions::from),
+        )
+    }
+}
+
+impl CacheRegistrationOptions for AsyncModuleOptions<CacheRuntimeOptions> {
+    type Output = ModuleDefinition;
+    fn register(self) -> Self::Output {
         CacheModule::native_metadata(false)
-            .registerAsync(InjectionToken::named(crate::CACHE_MODULE_OPTIONS), self)
+            .registerAsync(InjectionToken::of::<CacheRuntimeOptions>(), self)
+    }
+}
+
+pub trait CacheStaticOptions {
+    type Output;
+    fn register(self) -> Self::Output;
+}
+
+impl CacheStaticOptions for CacheModuleOptions {
+    type Output = DynamicModule;
+    fn register(self) -> Self::Output {
+        CacheModule::legacy_register(self)
+    }
+}
+
+impl CacheStaticOptions for CacheRuntimeOptions {
+    type Output = ModuleDefinition;
+    fn register(self) -> Self::Output {
+        let mut module = CacheModule::native_metadata(self.is_global);
+        module.providers.push(NativeProvider::value(
+            InjectionToken::of::<CacheRuntimeOptions>(),
+            "CacheRuntimeOptions",
+            Arc::new(self),
+        ));
+        ModuleDefinition::dynamic_module(module)
     }
 }
 
@@ -143,7 +225,7 @@ impl CacheModule {
         use crate::CacheManager;
         let mut module = ModuleMetadata::new::<Self>("CacheModule");
         module.global = global;
-        let options = InjectionToken::named(crate::CACHE_MODULE_OPTIONS);
+        let options = InjectionToken::of::<CacheRuntimeOptions>();
         let typed = InjectionToken::of::<CacheManager>();
         let named = InjectionToken::named(CACHE_MANAGER);
         let cache = InjectionToken::named("Cache");
@@ -155,16 +237,16 @@ impl CacheModule {
             },
         ))
         .with_constructor(NativeConstructor::sync(
-            vec![DependencySpec::required(options)],
+            vec![DependencySpec::required(options.clone())],
             |args| {
                 let options = args
                     .into_iter()
                     .next()
                     .flatten()
                     .ok_or("missing cache options")?
-                    .downcast::<CacheOptions>()
+                    .downcast::<CacheRuntimeOptions>()
                     .map_err(|_| "invalid cache options")?;
-                Ok(Arc::new(CacheManager::new((*options).clone())) as Instance)
+                Ok(Arc::new(options.build()?) as Instance)
             },
         ))
         .with_lifecycle(NativeLifecycle {
@@ -181,7 +263,16 @@ impl CacheModule {
             })),
             ..Default::default()
         });
-        module.providers = vec![provider];
+        let legacy_options = NativeProvider::new(ProviderRegistration::custom(
+            InjectionToken::named(crate::CACHE_MODULE_OPTIONS),
+            "CacheOptions",
+            CoreProvider::Factory { inject: vec![options.clone()] },
+        )).with_constructor(NativeConstructor::sync(vec![DependencySpec::required(options)], |args| {
+            let options = args.into_iter().next().flatten().ok_or("missing cache options")?
+                .downcast::<CacheRuntimeOptions>().map_err(|_| "invalid cache options")?;
+            Ok(Arc::new(options.options.clone()) as Instance)
+        }));
+        module.providers = vec![provider, legacy_options];
         for token in [&named, &cache] {
             module
                 .providers
@@ -196,11 +287,17 @@ impl CacheModule {
     }
 
     pub fn registerGlobalAsync(options: AsyncModuleOptions<CacheOptions>) -> ModuleDefinition {
-        Self::native_metadata(true)
-            .registerAsync(InjectionToken::named(crate::CACHE_MODULE_OPTIONS), options)
+        Self::native_metadata(true).registerAsync(
+            InjectionToken::of::<CacheRuntimeOptions>(),
+            options.map(CacheRuntimeOptions::from),
+        )
     }
 
-    pub fn register(options: CacheModuleOptions) -> DynamicModule {
+    pub fn register<O: CacheStaticOptions>(options: O) -> O::Output {
+        options.register()
+    }
+
+    fn legacy_register(options: CacheModuleOptions) -> DynamicModule {
         DynamicModule {
             global: options.isGlobal.unwrap_or(false),
             module: "CacheModule".to_string(),

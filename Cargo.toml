@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-cache-manager"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Rust port of @nestjs/cache-manager backed by moka."
 license = "MIT"
