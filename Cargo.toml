@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-cache-manager"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Rust port of @nestjs/cache-manager backed by moka."
 license = "MIT"
@@ -14,6 +14,7 @@ documentation = "https://docs.rs/nestrs-cache-manager"
 name = "cache_manager"
 
 [dependencies]
+nest-core = { package = "nestrs-nest", path = "../nestrs-nest/packages/core", version = "0.2.2" }
 async-trait = "0.1"
 moka = { version = "0.12", features = ["future"] }
 cache-manager-macros = { path = "../nestrs-cache-manager-macros", package = "nestrs-cache-manager-macros", version = "0.1.0" }
